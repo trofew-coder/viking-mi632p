@@ -15,8 +15,15 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
+#include <Ethernet.h>
 
 LiquidCrystal_I2C lcd(0x27, 20, 4);
+
+// --- Ethernet W5100 (SPI пины Mega) ---
+byte mac[] = { 0xDE, 0xAD, 0xBE, 0xEF, 0xFE, 0xED };
+IPAddress ip(192, 168, 1, 2);    // W5100
+IPAddress pi_ip(192, 168, 1, 1); // Pi
+EthernetServer eth_server(80);
 
 // --- ESC через Timer1 (пины 11=OC1A, 12=OC1B) ---
 const int PIN_ESC_LEFT  = 11;
@@ -355,6 +362,12 @@ void setup() {
   lcd.setCursor(0, 0); lcd.print("Viking MI 632 P");
   lcd.setCursor(0, 1); lcd.print("Boot Timer1");
 
+  // Ethernet W5100
+  Ethernet.begin(mac, ip);
+  eth_server.begin();
+  lcd.setCursor(0, 1); lcd.print("ETH:"); lcd.print(ip);
+  delay(500);
+
   // UART — Serial2 на пинах 16(RX2) / 17(TX2)
   // ВНИМАНИЕ: Serial (пины 0/1) неисправен — RX0 выгорел
   Serial2.begin(115200);
@@ -367,6 +380,54 @@ void setup() {
 
 void loop() {
   unsigned long now = millis();
+
+  // --- HTTP сервер W5100 ---
+  EthernetClient client = eth_server.available();
+  if (client) {
+    // Ждём пока клиент отправит данные
+    while (client.connected()) {
+      if (client.available()) {
+        char line = client.read();
+        // Конец HTTP-запроса — двойной перевод строки
+        if (line == '\n') {
+          // Отправляем JSON с телеметрией
+          long batt_mv = (long)analogRead(PIN_BATT) * 5000L / 1023L * BATT_DIV_RATIO;
+          String json = "{\"bump_front\":";
+          json += !digitalRead(PIN_BUMP_F);
+          json += ",\"bump_rear\":";
+          json += !digitalRead(PIN_BUMP_R);
+          json += ",\"tilt_left\":";
+          json += !digitalRead(PIN_TILT_L);
+          json += ",\"tilt_right\":";
+          json += !digitalRead(PIN_TILT_R);
+          json += ",\"battery_mv\":";
+          json += batt_mv;
+          json += ",\"speed_l\":";
+          json += speedL;
+          json += ",\"speed_r\":";
+          json += speedR;
+          json += ",\"blade_on\":";
+          json += _bladeOn ? "true" : "false";
+          json += ",\"system_safe\":";
+          json += systemSafe ? "true" : "false";
+          json += ",\"safe_reason\":\"";
+          json += safeReason;
+          json += "\"}";
+
+          client.println("HTTP/1.1 200 OK");
+          client.println("Content-Type: application/json");
+          client.println("Connection: close");
+          client.println("Access-Control-Allow-Origin: *");
+          client.print("Content-Length: ");
+          client.println(json.length());
+          client.println();
+          client.println(json);
+          break;
+        }
+      }
+    }
+    client.stop();
+  }
 
   // Чтение UART — Serial2 (пины 16/17), протокол v3: $CMD;ARGS*CS\n
   // Игнорим пакеты без $ — мусор на линии
