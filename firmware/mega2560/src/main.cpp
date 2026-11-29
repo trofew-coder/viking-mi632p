@@ -143,11 +143,16 @@ uint8_t parseHex2(const char* s) {
 // --- Протокол v3 ---
 void processCommand(const char* cmd) {
   if (cmd[0] == '\0') return;
+  
+  // Пропускаем $ если есть
+  const char* p = cmd;
+  if (*p == '$') p++;
+  
   lastHB = millis();
   digitalWrite(PIN_LED_OK, !digitalRead(PIN_LED_OK));
 
   char cmdCopy[64];
-  strncpy(cmdCopy, cmd, 63); cmdCopy[63] = '\0';
+  strncpy(cmdCopy, p, 63); cmdCopy[63] = '\0';
   char* star = strchr(cmdCopy, '*');
   char* cmdType = cmdCopy;
 
@@ -217,42 +222,42 @@ void processCommand(const char* cmd) {
       }
     }
   } else {
-    // Простой формат без $ и *CS
-    if (strcmp(cmd, "HB") == 0) {
+    // Простой формат без $ и *CS — используем cmdCopy (уже без $)
+    if (strcmp(cmdCopy, "HB") == 0) {
       if (!systemSafe) systemSafe = true;
       Serial.println("ACK;HB");
     } else {
-      char* semicolon = strchr(cmd, ';');
+      char* semicolon = strchr(cmdCopy, ';');
       if (semicolon) {
         *semicolon = '\0';
         char* args = semicolon + 1;
-        if (strcmp(cmd, "DRV") == 0) {
+        if (strcmp(cmdCopy, "DRV") == 0) {
           char* s2 = strchr(args, ';');
           if (s2) { *s2 = '\0'; setMotors(atoi(args), atoi(s2 + 1)); Serial.println("ACK;DRV"); }
-        } else if (strcmp(cmd, "BLD") == 0) {
+        } else if (strcmp(cmdCopy, "BLD") == 0) {
           setBlade(atoi(args) != 0); Serial.println("ACK;BLD");
-        } else if (strcmp(cmd, "S1") == 0) {
+        } else if (strcmp(cmdCopy, "S1") == 0) {
           servoAngle1 = constrain(atoi(args), 0, 180);
           Serial.print("ACK;S1;"); Serial.println(servoAngle1);
-        } else if (strcmp(cmd, "S2") == 0) {
+        } else if (strcmp(cmdCopy, "S2") == 0) {
           servoAngle2 = constrain(atoi(args), 0, 180);
           Serial.print("ACK;S2;"); Serial.println(servoAngle2);
-        } else if (strcmp(cmd, "R1") == 0) {
+        } else if (strcmp(cmdCopy, "R1") == 0) {
           setRelay1(atoi(args) != 0); Serial.print("ACK;R1;"); Serial.println(atoi(args));
-        } else if (strcmp(cmd, "R2") == 0) {
+        } else if (strcmp(cmdCopy, "R2") == 0) {
           setRelay2(atoi(args) != 0); Serial.print("ACK;R2;"); Serial.println(atoi(args));
-        } else if (strcmp(cmd, "TIME") == 0) {
+        } else if (strcmp(cmdCopy, "TIME") == 0) {
           char* i1 = strchr(args, ';');
           if (i1) { *i1 = '\0'; clockH = atoi(args); clockM = atoi(i1 + 1); clockLastSync = millis(); Serial.print("ACK;TIME;"); Serial.println(args); }
-        } else if (strcmp(cmd, "ROT") == 0) {
+        } else if (strcmp(cmdCopy, "ROT") == 0) {
           remoteRot = atol(args);
-        } else if (strcmp(cmd, "BTN") == 0) {
+        } else if (strcmp(cmdCopy, "BTN") == 0) {
           remoteEvt = 'C'; remoteEvtAt = millis();
-        } else if (strcmp(cmd, "RST") == 0) {
+        } else if (strcmp(cmdCopy, "RST") == 0) {
           remoteRot = 0; remoteEvt = 'Z'; remoteEvtAt = millis();
         }
       } else {
-        Serial.print("ERR;UNKNOWN_CMD:"); Serial.println(cmd);
+        Serial.print("ERR;UNKNOWN_CMD:"); Serial.println(cmdCopy);
       }
     }
   }
