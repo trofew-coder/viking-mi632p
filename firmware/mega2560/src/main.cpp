@@ -1,34 +1,24 @@
 // firmware/mega2560/src/main.cpp
 // Протокол v3: $CMD;ARGS*CS\n (XOR-контрольная сумма)
-// От 28.11.2026:
-// - UART: Serial2 (пины 16 RX2 / 17 TX2) — подтверждено тестом эхо
-// - Чистые C-строки для rxBuffer, без String fragmentation
-// - Пины 11/12 (Timer1) для ESC, 5/4 (Timer2) для серв, 47/48/49 для реле/ножа
-// - UART для связи с Pi через Serial2 (пины 16 RX2 / 17 TX2)
-//   ВНИМАНИЕ: аппаратный Serial (пины 0/1) неисправен на текущем клоне Mega!
-// - Формат кадра: $CMD;ARGS*CS\n
-//   $ — стартовый маркер
-//   CMD;ARGS — команда с аргументами
-//   *CS — разделитель XOR-контрольной суммы
-//   CS — XOR всех байтов между $ и * (2 hex-символа)
+// От 29.11.2026:
+// - USB Serial (пины 0/1) — для отладки через USB
+// - Serial2 (пины 16/17) — резерв для UART с Pi
+// - Ethernet W5100 на SPI (пины 50-53) — HTTP JSON API
+// - LCD временно отключён (I2C зависает если нет устройства)
 
 #include <Arduino.h>
-#include <Wire.h>
-#include <LiquidCrystal_I2C.h>
 #include <Ethernet.h>
+#include <SPI.h>
 
-LiquidCrystal_I2C lcd(0x27, 20, 4);
-
-// --- Ethernet W5100 (SPI пины Mega) ---
-byte mac[] = { 0xDE, 0xAD, 0xBE, 0xEF, 0xFE, 0xED };
-IPAddress ip(192, 168, 1, 2);    // W5100
-IPAddress pi_ip(192, 168, 1, 1); // Pi
-EthernetServer eth_server(80);
+// --- Ethernet W5100 (SPI пины Mega 50-53) ---
+static byte mymac[] = { 0xDE, 0xAD, 0xBE, 0xEF, 0xFE, 0xED };
+static IPAddress myip(192, 168, 1, 2);
+static IPAddress gwip(192, 168, 1, 1);
+EthernetServer ethServer(80);
 
 // --- ESC через Timer1 (пины 11=OC1A, 12=OC1B) ---
 const int PIN_ESC_LEFT  = 11;
 const int PIN_ESC_RIGHT = 12;
-// Сервы на Timer2 пинах (4, 5) — не конфликтуют с Timer1
 const int PIN_SERVO1 = 5;
 const int PIN_SERVO2 = 4;
 const int PIN_RELAY1 = 47;
@@ -38,46 +28,40 @@ const int PIN_BUMP_F = 30, PIN_BUMP_R = 31;
 const int PIN_TILT_L = 32, PIN_TILT_R = 33;
 const int PIN_BATT   = A0, PIN_LED_OK = 13;
 
-const unsigned long HEARTBEAT_TIMEOUT_MS = 2000; // 2s — с запасом поверх 250ms HB
-const unsigned long SENSORS_REPORT_MS    = 5000; // 5s — не блокировать UART
+const unsigned long HEARTBEAT_TIMEOUT_MS = 2000;
+const unsigned long SENSORS_REPORT_MS    = 5000;
 const int BATT_DIV_RATIO = 11;
 
-// ESC параметры (микросекунды)
+// ESC параметры
 const int ESC_NEUTRAL = 1500;
 const int ESC_MIN     = 1000;
 const int ESC_MAX     = 2000;
-
-// Timer1 параметры: Fast PWM, prescaler 8, 20kHz servo signal
 const unsigned long TIMER1_TOP = 20000 - 1;
 
-// Софт-сервы: 50Hz (20ms период), 500-2300 мкс импульс
+// Софт-сервы
 const unsigned long SERVO_PULSE_PERIOD = 20000;
-const int SERVO_MIN_US = 500;  // 0°
-const int SERVO_MAX_US = 2300; // 180°
+const int SERVO_MIN_US = 500;
+const int SERVO_MAX_US = 2300;
 
-// Буфер UART (char[], без String!)
+// Буфер UART
 char rxBuf[64];
 uint8_t rxLen = 0;
 
 // Состояние
-unsigned long lastHB = 0, lastSR = 0, lastLCD = 0;
+unsigned long lastHB = 0, lastSR = 0;
 bool systemSafe = true;
 int16_t speedL = 0, speedR = 0;
 bool _bladeOn = false;
-// safeReason — char array вместо String (меньше heap fragmentation)
 char safeReason[32];
 int clockH = 0, clockM = 0;
 unsigned long clockLastSync = 0;
 
-// Пульт
 long remoteRot = 0;
 char remoteEvt = 'R';
 unsigned long remoteEvtAt = 0;
 
-// Софт-сервы
 int servoAngle1 = 90, servoAngle2 = 90;
 unsigned long servo1PulseStart = 0, servo2PulseStart = 0;
-unsigned long servo1TargetUs = 1500, servo2TargetUs = 1500;
 
 // --- ESC функции ---
 void setESCLeft(int us) {
@@ -90,7 +74,6 @@ void setESCRight(int us) {
   OCR1B = (unsigned long)us * TIMER1_TOP / 10000UL;
 }
 
-// Скорость (-255..255) → микросекунды ESC
 int16_t speedToUS(int16_t speed) {
   if (speed == 0) return ESC_NEUTRAL;
   if (speed > 0) return ESC_NEUTRAL + (int16_t)((float)speed / 255.0 * (ESC_MAX - ESC_NEUTRAL));
@@ -114,7 +97,7 @@ void emergencyStop(const char* reason) {
   setESCLeft(ESC_NEUTRAL); setESCRight(ESC_NEUTRAL);
   systemSafe = false;
   strncpy(safeReason, reason, 31); safeReason[31] = '\0';
-  Serial2.print("SAFE;"); Serial2.println(reason);
+  Serial.print("SAFE;"); Serial.println(reason);
 }
 
 // --- Часы ---
@@ -132,48 +115,19 @@ void updateServos() {
   unsigned long now = micros();
   int us1 = SERVO_MIN_US + (int)((float)servoAngle1 / 180.0 * (SERVO_MAX_US - SERVO_MIN_US));
   int us2 = SERVO_MIN_US + (int)((float)servoAngle2 / 180.0 * (SERVO_MAX_US - SERVO_MIN_US));
-  servo1TargetUs = us1; servo2TargetUs = us2;
   if (now - servo1PulseStart >= SERVO_PULSE_PERIOD) servo1PulseStart = now;
   if (now - servo2PulseStart >= SERVO_PULSE_PERIOD) servo2PulseStart = now;
   digitalWrite(PIN_SERVO1, (now - servo1PulseStart < (unsigned long)us1) ? HIGH : LOW);
   digitalWrite(PIN_SERVO2, (now - servo2PulseStart < (unsigned long)us2) ? HIGH : LOW);
 }
 
-// --- LCD (snprintf, без String) ---
-void updateLcd() {
-  tickClock();
-  lcd.setCursor(0, 0);
-  {
-    const char* st = systemSafe ? "STATUS: READY" : "STATUS: SAFE ";
-    char e = (millis() - remoteEvtAt < 1500UL) ? remoteEvt : 'R';
-    char rs[16];
-    snprintf(rs, sizeof(rs), "%c%ld", e, (long)remoteRot);
-    // Ограничить до 6 символов
-    if (strlen(rs) > 6) rs[6] = '\0';
-    lcd.print(st); lcd.print(" "); lcd.print(rs);
-  }
-  long batt_mv = (long)analogRead(PIN_BATT) * 5000L / 1023L * BATT_DIV_RATIO;
-  lcd.setCursor(0, 1);
-  lcd.print("BAT:"); lcd.print(batt_mv / 1000); lcd.print("."); lcd.print((batt_mv % 1000) / 100); lcd.print("V  ");
-  lcd.print(_bladeOn ? "BLD:ON " : "BLD:OFF"); lcd.print("    ");
-  lcd.setCursor(0, 2);
-  lcd.print("L:"); lcd.print(speedL); lcd.print(" R:"); lcd.print(speedR); lcd.print("  ");
-  char timeBuf[6];
-  snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d", clockH, clockM);
-  lcd.print(timeBuf); lcd.print("   ");
-  lcd.setCursor(0, 3);
-  if (!systemSafe) { lcd.print("! "); lcd.print(safeReason); lcd.print("          "); }
-  else { lcd.print("HB OK  TILT:"); lcd.print(digitalRead(PIN_TILT_L) ? '0' : '1'); lcd.print(digitalRead(PIN_TILT_R) ? '0' : '1'); lcd.print("  "); }
-}
-
-// --- XOR-контрольная сумма: XOR всех байтов между $ и * ---
+// --- XOR-контрольная сумма ---
 uint8_t xorChecksum(const char* s, uint8_t len) {
   uint8_t cs = 0;
   for (uint8_t i = 0; i < len; i++) cs ^= (uint8_t)s[i];
   return cs;
 }
 
-// Парсить 2 hex-символа -> число
 uint8_t parseHex2(const char* s) {
   uint8_t val = 0;
   for (uint8_t i = 0; i < 2; i++) {
@@ -186,9 +140,7 @@ uint8_t parseHex2(const char* s) {
   return val;
 }
 
-// --- Протокол v3: $CMD;ARGS*CS\n ---
-// $ — стартовый маркер (игнор мусора)
-// CS — XOR всех байтов между $ и *
+// --- Протокол v3 ---
 void processCommand(const char* cmd) {
   if (cmd[0] == '\0') return;
   lastHB = millis();
@@ -200,17 +152,12 @@ void processCommand(const char* cmd) {
   char* cmdType = cmdCopy;
 
   if (star) {
-    // Разделить по * — перед * — команда, после * — контрольная сумма
     *star = '\0';
     char* csStr = star + 1;
     if (strlen(csStr) >= 2) {
       uint8_t expectedCS = parseHex2(csStr);
-      // Посчитать реальную XOR всех байтов до *
       uint8_t realCS = xorChecksum(cmdCopy, strlen(cmdCopy));
-      if (realCS != expectedCS) {
-        // Контрольная сумма не совпала — отбросить пакет
-        return;
-      }
+      if (realCS != expectedCS) return;
     }
     char* semicolon = strchr(cmdCopy, ';');
     if (semicolon) {
@@ -218,65 +165,62 @@ void processCommand(const char* cmd) {
       char* args = semicolon + 1;
       if (strcmp(cmdType, "DRV") == 0) {
         char* s2 = strchr(args, ';');
-        if (!s2) { Serial2.println("ERR;DRV_FORMAT"); return; }
-        *s2 = '\0'; setMotors(atoi(args), atoi(s2 + 1)); Serial2.println("ACK;DRV");
+        if (!s2) { Serial.println("ERR;DRV_FORMAT"); return; }
+        *s2 = '\0'; setMotors(atoi(args), atoi(s2 + 1)); Serial.println("ACK;DRV");
       } else if (strcmp(cmdType, "ESC") == 0) {
         char* s2 = strchr(args, ';');
-        if (!s2) { Serial2.println("ERR;ESC_FORMAT"); return; }
+        if (!s2) { Serial.println("ERR;ESC_FORMAT"); return; }
         *s2 = '\0'; setESCLeft(atoi(args)); setESCRight(atoi(s2 + 1));
-        Serial2.print("ACK;ESC;"); Serial2.print(atoi(args)); Serial2.print(";"); Serial2.println(atoi(s2 + 1));
+        Serial.print("ACK;ESC;"); Serial.print(atoi(args)); Serial.print(";"); Serial.println(atoi(s2 + 1));
       } else if (strcmp(cmdType, "BLD") == 0) {
-        setBlade(atoi(args) != 0); Serial2.println("ACK;BLD");
+        setBlade(atoi(args) != 0); Serial.println("ACK;BLD");
       } else if (strcmp(cmdType, "HB") == 0) {
         if (!systemSafe) systemSafe = true;
-        Serial2.println("ACK;HB");
+        Serial.println("ACK;HB");
       } else if (strcmp(cmdType, "S1") == 0) {
         int a = constrain(atoi(args), 0, 180);
         servoAngle1 = a;
-        servo1TargetUs = SERVO_MIN_US + (int)((float)a / 180.0 * (SERVO_MAX_US - SERVO_MIN_US));
-        Serial2.print("ACK;S1;"); Serial2.println(a);
+        Serial.print("ACK;S1;"); Serial.println(a);
       } else if (strcmp(cmdType, "S2") == 0) {
         int a = constrain(atoi(args), 0, 180);
         servoAngle2 = a;
-        servo2TargetUs = SERVO_MIN_US + (int)((float)a / 180.0 * (SERVO_MAX_US - SERVO_MIN_US));
-        Serial2.print("ACK;S2;"); Serial2.println(a);
+        Serial.print("ACK;S2;"); Serial.println(a);
       } else if (strcmp(cmdType, "R1") == 0) {
         setRelay1(atoi(args) != 0);
-        Serial2.print("ACK;R1;"); Serial2.println(atoi(args));
+        Serial.print("ACK;R1;"); Serial.println(atoi(args));
       } else if (strcmp(cmdType, "R2") == 0) {
         setRelay2(atoi(args) != 0);
-        Serial2.print("ACK;R2;"); Serial2.println(atoi(args));
+        Serial.print("ACK;R2;"); Serial.println(atoi(args));
       } else if (strcmp(cmdType, "TIME") == 0) {
         char* i1 = strchr(args, ';');
         if (i1) {
           *i1 = '\0'; clockH = atoi(args); clockM = atoi(i1 + 1); clockLastSync = millis();
           char timeBuf[6];
           snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d", clockH, clockM);
-          Serial2.print("ACK;TIME;"); Serial2.println(timeBuf);
-        } else { Serial2.println("ERR;TIME_FORMAT"); }
+          Serial.print("ACK;TIME;"); Serial.println(timeBuf);
+        } else { Serial.println("ERR;TIME_FORMAT"); }
       } else if (strcmp(cmdType, "ROT") == 0) {
-        remoteRot = atol(args); lastLCD = 0;
+        remoteRot = atol(args);
       } else if (strcmp(cmdType, "BTN") == 0) {
-        remoteEvt = 'C'; remoteEvtAt = millis(); lastLCD = 0;
+        remoteEvt = 'C'; remoteEvtAt = millis();
       } else if (strcmp(cmdType, "RST") == 0) {
-        remoteRot = 0; remoteEvt = 'Z'; remoteEvtAt = millis(); lastLCD = 0;
+        remoteRot = 0; remoteEvt = 'Z'; remoteEvtAt = millis();
       } else {
-        Serial2.print("ERR;UNKNOWN_CMD:"); Serial2.println(cmdType);
+        Serial.print("ERR;UNKNOWN_CMD:"); Serial.println(cmdType);
       }
     } else {
-      // Команда без аргументов ($HB)
       if (strcmp(cmdType, "HB") == 0) {
         if (!systemSafe) systemSafe = true;
-        Serial2.println("ACK;HB");
+        Serial.println("ACK;HB");
       } else {
-        Serial2.print("ERR;UNKNOWN_CMD:"); Serial2.println(cmdType);
+        Serial.print("ERR;UNKNOWN_CMD:"); Serial.println(cmdType);
       }
     }
   } else {
-    // Нет '*' — простой формат CMD;ARGS без $ и *CS
+    // Простой формат без $ и *CS
     if (strcmp(cmd, "HB") == 0) {
       if (!systemSafe) systemSafe = true;
-      Serial2.println("ACK;HB");
+      Serial.println("ACK;HB");
     } else {
       char* semicolon = strchr(cmd, ';');
       if (semicolon) {
@@ -284,37 +228,77 @@ void processCommand(const char* cmd) {
         char* args = semicolon + 1;
         if (strcmp(cmd, "DRV") == 0) {
           char* s2 = strchr(args, ';');
-          if (s2) { *s2 = '\0'; setMotors(atoi(args), atoi(s2 + 1)); Serial2.println("ACK;DRV"); }
+          if (s2) { *s2 = '\0'; setMotors(atoi(args), atoi(s2 + 1)); Serial.println("ACK;DRV"); }
         } else if (strcmp(cmd, "BLD") == 0) {
-          setBlade(atoi(args) != 0); Serial2.println("ACK;BLD");
+          setBlade(atoi(args) != 0); Serial.println("ACK;BLD");
         } else if (strcmp(cmd, "S1") == 0) {
-          int a = constrain(atoi(args), 0, 180);
-          servoAngle1 = a;
-          servo1TargetUs = SERVO_MIN_US + (int)((float)a / 180.0 * (SERVO_MAX_US - SERVO_MIN_US));
-          Serial2.print("ACK;S1;"); Serial2.println(a);
+          servoAngle1 = constrain(atoi(args), 0, 180);
+          Serial.print("ACK;S1;"); Serial.println(servoAngle1);
         } else if (strcmp(cmd, "S2") == 0) {
-          int a = constrain(atoi(args), 0, 180);
-          servoAngle2 = a;
-          servo2TargetUs = SERVO_MIN_US + (int)((float)a / 180.0 * (SERVO_MAX_US - SERVO_MIN_US));
-          Serial2.print("ACK;S2;"); Serial2.println(a);
+          servoAngle2 = constrain(atoi(args), 0, 180);
+          Serial.print("ACK;S2;"); Serial.println(servoAngle2);
         } else if (strcmp(cmd, "R1") == 0) {
-          setRelay1(atoi(args) != 0); Serial2.print("ACK;R1;"); Serial2.println(atoi(args));
+          setRelay1(atoi(args) != 0); Serial.print("ACK;R1;"); Serial.println(atoi(args));
         } else if (strcmp(cmd, "R2") == 0) {
-          setRelay2(atoi(args) != 0); Serial2.print("ACK;R2;"); Serial2.println(atoi(args));
+          setRelay2(atoi(args) != 0); Serial.print("ACK;R2;"); Serial.println(atoi(args));
         } else if (strcmp(cmd, "TIME") == 0) {
           char* i1 = strchr(args, ';');
-          if (i1) { *i1 = '\0'; clockH = atoi(args); clockM = atoi(i1 + 1); clockLastSync = millis(); Serial2.print("ACK;TIME;"); Serial2.println(args); }
+          if (i1) { *i1 = '\0'; clockH = atoi(args); clockM = atoi(i1 + 1); clockLastSync = millis(); Serial.print("ACK;TIME;"); Serial.println(args); }
         } else if (strcmp(cmd, "ROT") == 0) {
-          remoteRot = atol(args); lastLCD = 0;
+          remoteRot = atol(args);
         } else if (strcmp(cmd, "BTN") == 0) {
-          remoteEvt = 'C'; remoteEvtAt = millis(); lastLCD = 0;
+          remoteEvt = 'C'; remoteEvtAt = millis();
         } else if (strcmp(cmd, "RST") == 0) {
-          remoteRot = 0; remoteEvt = 'Z'; remoteEvtAt = millis(); lastLCD = 0;
+          remoteRot = 0; remoteEvt = 'Z'; remoteEvtAt = millis();
         }
       } else {
-        Serial2.print("ERR;UNKNOWN_CMD:"); Serial2.println(cmd);
+        Serial.print("ERR;UNKNOWN_CMD:"); Serial.println(cmd);
       }
     }
+  }
+}
+
+// --- Ethernet HTTP-сервер ---
+static void handleHTTP() {
+  EthernetClient client = ethServer.available();
+  if (client) {
+    while (client.connected()) {
+      if (client.available()) {
+        char line[1];
+        client.readBytes(line, 1);
+        if (line[0] == '\n') {
+          long batt_mv = (long)analogRead(PIN_BATT) * 5000L / 1023L * BATT_DIV_RATIO;
+          client.println("HTTP/1.1 200 OK");
+          client.println("Content-Type: application/json");
+          client.println("Connection: close");
+          client.println("Access-Control-Allow-Origin: *");
+          client.println();
+          client.print("{\"bump_front\":");
+          client.print(!digitalRead(PIN_BUMP_F));
+          client.print(",\"bump_rear\":");
+          client.print(!digitalRead(PIN_BUMP_R));
+          client.print(",\"tilt_left\":");
+          client.print(!digitalRead(PIN_TILT_L));
+          client.print(",\"tilt_right\":");
+          client.print(!digitalRead(PIN_TILT_R));
+          client.print(",\"battery_mv\":");
+          client.print(batt_mv);
+          client.print(",\"speed_l\":");
+          client.print(speedL);
+          client.print(",\"speed_r\":");
+          client.print(speedR);
+          client.print(",\"blade_on\":");
+          client.print(_bladeOn ? "true" : "false");
+          client.print(",\"system_safe\":");
+          client.print(systemSafe ? "true" : "false");
+          client.print(",\"safe_reason\":\"");
+          client.print(safeReason);
+          client.println("\"}");
+          break;
+        }
+      }
+    }
+    client.stop();
   }
 }
 
@@ -323,14 +307,13 @@ void reportSensors() {
   int bumpF = !digitalRead(PIN_BUMP_F), bumpR = !digitalRead(PIN_BUMP_R);
   int tiltL = !digitalRead(PIN_TILT_L), tiltR = !digitalRead(PIN_TILT_R);
   long batt_mv = (long)analogRead(PIN_BATT) * 5000L / 1023L * BATT_DIV_RATIO;
-  Serial2.print("SENS;"); Serial2.print(bumpF); Serial2.print(";"); Serial2.print(bumpR); Serial2.print(";");
-  Serial2.print(tiltL); Serial2.print(";"); Serial2.print(tiltR); Serial2.print(";"); Serial2.println(batt_mv);
+  Serial.print("SENS;"); Serial.print(bumpF); Serial.print(";"); Serial.print(bumpR); Serial.print(";");
+  Serial.print(tiltL); Serial.print(";"); Serial.print(tiltR); Serial.print(";"); Serial.println(batt_mv);
   if (tiltL || tiltR) emergencyStop("TILT");
 }
 
-// --- Init ---
+// --- Init ESC ---
 void initESC() {
-  // Timer1: Fast PWM 8-bit phase correct, prescaler 8 → 20kHz
   TCCR1A = _BV(COM1A1) | _BV(COM1B1) | _BV(WGM11);
   TCCR1B = _BV(WGM13) | _BV(WGM12) | _BV(CS12);
   ICR1 = TIMER1_TOP;
@@ -341,105 +324,48 @@ void initESC() {
 }
 
 void setup() {
-  // Инициализация safeReason
   safeReason[0] = '\0';
 
-  // Пины
   pinMode(PIN_BLADE, OUTPUT); pinMode(PIN_BUMP_F, INPUT_PULLUP); pinMode(PIN_BUMP_R, INPUT_PULLUP);
   pinMode(PIN_TILT_L, INPUT_PULLUP); pinMode(PIN_TILT_R, INPUT_PULLUP); pinMode(PIN_BATT, INPUT);
   pinMode(PIN_LED_OK, OUTPUT); pinMode(PIN_RELAY1, OUTPUT); pinMode(PIN_RELAY2, OUTPUT);
   pinMode(PIN_SERVO1, OUTPUT); pinMode(PIN_SERVO2, OUTPUT);
 
-  // Безопасное состояние
   setBlade(false); setRelay1(false); setRelay2(false);
   digitalWrite(PIN_SERVO1, LOW); digitalWrite(PIN_SERVO2, LOW);
 
-  // Инициализация ESC
+  // ESC Timer1
   initESC();
 
-  // LCD
-  Wire.begin(); lcd.init(); lcd.backlight();
-  lcd.setCursor(0, 0); lcd.print("Viking MI 632 P");
-  lcd.setCursor(0, 1); lcd.print("Boot Timer1");
-
-  // Ethernet W5100
-  Ethernet.begin(mac, ip);
-  eth_server.begin();
-  lcd.setCursor(0, 1); lcd.print("ETH:"); lcd.print(ip);
-  delay(500);
-
-  // UART — Serial2 на пинах 16(RX2) / 17(TX2)
-  // ВНИМАНИЕ: Serial (пины 0/1) неисправен — RX0 выгорел
-  Serial2.begin(115200);
+  // USB Serial — ДО Ethernet
+  Serial.begin(115200);
   lastHB = millis();
-  Serial2.println("ACK;BOOT BLDC");
+  Serial.println("ACK;BOOT BLDC");
+  delay(100);
 
-  // 2 сек для калибровки ESC
-  delay(2000);
+  // Ethernet W5100 — ПОСЛЕ Serial
+  Ethernet.begin(mymac, myip);
+  ethServer.begin();
+  Serial.println("ETH OK 192.168.1.2");
+  delay(100);
 }
 
 void loop() {
   unsigned long now = millis();
 
-  // --- HTTP сервер W5100 ---
-  EthernetClient client = eth_server.available();
-  if (client) {
-    // Ждём пока клиент отправит данные
-    while (client.connected()) {
-      if (client.available()) {
-        char line = client.read();
-        // Конец HTTP-запроса — двойной перевод строки
-        if (line == '\n') {
-          // Отправляем JSON с телеметрией
-          long batt_mv = (long)analogRead(PIN_BATT) * 5000L / 1023L * BATT_DIV_RATIO;
-          String json = "{\"bump_front\":";
-          json += !digitalRead(PIN_BUMP_F);
-          json += ",\"bump_rear\":";
-          json += !digitalRead(PIN_BUMP_R);
-          json += ",\"tilt_left\":";
-          json += !digitalRead(PIN_TILT_L);
-          json += ",\"tilt_right\":";
-          json += !digitalRead(PIN_TILT_R);
-          json += ",\"battery_mv\":";
-          json += batt_mv;
-          json += ",\"speed_l\":";
-          json += speedL;
-          json += ",\"speed_r\":";
-          json += speedR;
-          json += ",\"blade_on\":";
-          json += _bladeOn ? "true" : "false";
-          json += ",\"system_safe\":";
-          json += systemSafe ? "true" : "false";
-          json += ",\"safe_reason\":\"";
-          json += safeReason;
-          json += "\"}";
+  // HTTP-сервер
+  handleHTTP();
 
-          client.println("HTTP/1.1 200 OK");
-          client.println("Content-Type: application/json");
-          client.println("Connection: close");
-          client.println("Access-Control-Allow-Origin: *");
-          client.print("Content-Length: ");
-          client.println(json.length());
-          client.println();
-          client.println(json);
-          break;
-        }
-      }
-    }
-    client.stop();
-  }
-
-  // Чтение UART — Serial2 (пины 16/17), протокол v3: $CMD;ARGS*CS\n
-  // Игнорим пакеты без $ — мусор на линии
-  while (Serial2.available()) {
-    char c = (char)Serial2.read();
+  // Чтение UART — Serial (пины 0/1, USB)
+  while (Serial.available()) {
+    char c = (char)Serial.read();
     if (c == '\n') {
       if (rxLen > 0 && rxBuf[rxLen - 1] == '\r') rxBuf[--rxLen] = '\0';
       if (rxLen > 0) processCommand(rxBuf);
       rxLen = 0;
     } else {
       if (rxLen < 63) { rxBuf[rxLen++] = c; rxBuf[rxLen] = '\0'; }
-      else { rxLen = 0; } // Переполнение — сброс
+      else { rxLen = 0; }
     }
   }
 
@@ -453,11 +379,6 @@ void loop() {
   // Датчики
   if (now - lastSR > SENSORS_REPORT_MS) {
     lastSR = now; reportSensors();
-  }
-
-  // LCD
-  if (now - lastLCD > 500) {
-    lastLCD = now; updateLcd();
   }
 
   // Софт-сервы
